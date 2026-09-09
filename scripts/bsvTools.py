@@ -238,6 +238,7 @@ set project_dir {project_dir}
 set project_name {project_name}
 set src_path {src_path}
 # optional variables
+set top_module {{{top_module}}}
 set script_path {{{script_path}}}
 
 puts "Creating project $project_name at path $project_dir"
@@ -277,9 +278,10 @@ exit 0
         f.write(create_project.format(
             project_dir=proj_path,
             project_name=cli.projectname,
+            top_module=cli.topModule,
             src_path=src_path,
             part=cli.part,
-            script_path=script_path
+            script_path=script_path,
         ))
 
     with subprocess.Popen("vivado -mode batch -source temp.tcl -nojournal -nolog", shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1, text=True) as proc:

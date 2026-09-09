@@ -100,11 +100,11 @@ compile_top: $(BUILDDIR)/bsc_defines | directories
 	$(SILENTCMD)$(BSV) -elab -verilog $(COMPLETE_FLAGS) $(BSC_FLAGS) -g $(TOP_MODULE) -u $(SRCDIR)/$(MAIN_MODULE).bsv
 
 ifdef PART
-PART:= --part $(PART)
+VIVADO_PART:= --part $(PART)
 endif
 
 ifdef SCRIPT
-SCRIPT:= --script $(SCRIPT)
+VIVADO_SCRIPT:= --script $(SCRIPT)
 endif
 
 vivado_tcl_clean:
@@ -117,8 +117,8 @@ vivado_tcl: compile_top vivado_tcl_clean clean
 				--verilog_dir $(VERILOGDIR) $(VERILOGDIR_EXTRAS) \
 				$(EXCLUDED_VIVADO) \
 				$(VIVADO_INCLUDES) \
-				$(PART) \
-				$(SCRIPT)
+				$(VIVADO_PART) \
+				$(VIVADO_SCRIPT)
 
 else
 BASEPARAMS=-sim
