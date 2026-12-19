@@ -6,17 +6,16 @@ ifndef VERBOSE
 	SILENTCMD=@
 endif
 
-ZIP:=""
-ifeq (, $(shell which zip))
+ZIP:=$(shell which zip 2>/dev/null)
+ifeq (, $(ZIP))
 $(warning "No zip in $(PATH), make ip will not generate zip file")
-else
-	ZIP:=$(shell which zip)
 endif
 
 OUTFILE?=out
+PWD=$(CURDIR)
 SRCDIR?=$(PWD)/src
 BSV=bsc
-PWD?=$(shell pwd)
+
 BSV_TOOLS_PY:=$(BSV_TOOLS)/scripts/bsvTools.py
 BSV_DEPS:=$(BSV_TOOLS)/scripts/bsvDeps.py
 
@@ -59,12 +58,15 @@ BSC_FLAGS += -v
 endif
 
 ifeq ($(SIM_TYPE), VERILOG)
-VERILOGDIR=verilog
-BASEPARAMS=-verilog -vdir $(BUILDDIR)/$(VERILOGDIR) -vsim $(VERILOG_SIM)
-BASEPARAMS_SIM=-verilog -vdir $(VERILOGDIR) -vsim $(VERILOG_SIM)
+VERILOGDIR?=$(BUILDDIR)/verilog
+override VERILOGDIR:=$(abspath $(VERILOGDIR))
+EXTRA_VERILOG_LIBS?=
+VSIM?=modelsim
+BASEPARAMS=-verilog -vdir $(VERILOGDIR) -vsearch +:$(EXTRA_VERILOG_LIBS) -vsim $(VSIM)
+BASEPARAMS_SIM=-verilog -vdir $(VERILOGDIR) -vsearch +:$(EXTRA_VERILOG_LIBS) -vsim $(VSIM)
 COMPILE_FLAGS=-fdir $(PWD) -simdir $(BUILDDIR) -bdir $(BUILDDIR) -info-dir $(BUILDDIR) -p $(LIBRARIES)
 COMPLETE_FLAGS=$(BASEPARAMS) $(COMPILE_FLAGS)
-USED_DIRECTORIES += $(BUILDDIR)/$(VERILOGDIR)
+USED_DIRECTORIES += $(VERILOGDIR)
 BSC_FLAGS += -D VERILOG
 
 ifdef VIVADO_ADD_PARAMS
@@ -97,6 +99,27 @@ endif
 compile_top: $(BUILDDIR)/bsc_defines | directories
 	$(SILENTCMD)$(BSV) -elab -verilog $(COMPLETE_FLAGS) $(BSC_FLAGS) -g $(TOP_MODULE) -u $(SRCDIR)/$(MAIN_MODULE).bsv
 
+ifdef PART
+VIVADO_PART:= --part $(PART)
+endif
+
+ifdef SCRIPT
+VIVADO_SCRIPT:= --script $(SCRIPT)
+endif
+
+vivado_tcl_clean:
+	$(RM) -rf $(BUILDDIR)/$(PROJECT_NAME)
+
+vivado_tcl: compile_top vivado_tcl_clean clean
+	$(SILENTCMD)cd $(BUILDDIR); $(BSV_TOOLS_PY) $(PWD) \
+	mkVivadoTCL $(PROJECT_NAME) \
+				$(TOP_MODULE) \
+				--verilog_dir $(VERILOGDIR) $(VERILOGDIR_EXTRAS) \
+				$(EXCLUDED_VIVADO) \
+				$(VIVADO_INCLUDES) \
+				$(VIVADO_PART) \
+				$(VIVADO_SCRIPT)
+
 ifdef SYNTH_TARGET
 SYNTH_TARGET := --synth_and_target $(SYNTH_TARGET)
 endif
@@ -121,20 +144,19 @@ ifdef YOSYS_VERILOG_INCLUDES
 YOSYS_VERILOG_INCLUDES:= --includes $(YOSYS_VERILOG_INCLUDES)
 endif
 
-$(info $(YOSYS_CUSTOM_COMMANDS))
-
 verilog_clean:
-	$(RM) -rf $(BUILDDIR)/$(VERILOGDIR)
+	$(RM) -rf $(VERILOGDIR)
 
 yosys_clean:
 	$(RM) -f $(BUILDDIR)/$(PROJECT_NAME)*
 	$(RM) -rf $(BUILDDIR)/synth/$(PROJECT_NAME)
 
-yosys: compile_top yosys_clean clean
+yosys: compile_top
+	$(SILENTCMD)$(MAKE) yosys_clean clean
 	$(SILENTCMD)cd $(BUILDDIR); $(BSV_TOOLS_PY) $(PWD) \
 		mkYosys $(PROJECT_NAME) \
 				$(TOP_MODULE) \
-				--verilog_dir $(VERILOGDIR) \
+				--verilog_dir $(VERILOGDIR) $(VERILOGDIR_EXTRAS) \
 				$(CONSTRAINT_FILES) \
 				$(SYNTH_TARGET) \
 				$(PNR_OPTIONS) \
@@ -155,18 +177,19 @@ SRCS=$(wildcard $(SRCDIR)/*.bsv)
 ifdef TEST_DIR
 SRCS+=$(wildcard $(TEST_DIR)/*.bsv)
 endif
-$(shell $(BSV_DEPS) $(SRCDIR) $(TEST_DIR) $(BUILDDIR) $(RUN_TEST) > .deps)
+$(shell $(BSV_DEPS) $(SRCDIR) $(BUILDDIR) "$(RUN_TEST)" $(TEST_DIR) > .deps)
 include .deps
 
 $(USED_DIRECTORIES):
 	$(MKDIR) -p $@
 
 .DEFAULT_GOAL := all
-all: sim
+DEFAULT_TARGET ?= sim
+all: $(DEFAULT_TARGET)
 
 .PHONY: force
-$(BUILDDIR)/bsc_defines: force
-	@echo '$(BSC_FLAGS)' | cmp -s - $@ || (echo '$(BSC_FLAGS)' > $@ ; $(MAKE) clean_project)
+$(BUILDDIR)/bsc_defines: force | directories
+	@echo '$(shell echo $(BSC_FLAGS) | sed -r "s/'/'\\\''/g")' | cmp -s - $@ || (echo '$(shell echo $(BSC_FLAGS) | sed -r "s/'/'\\\''/g")' > $@ ; $(MAKE) clean_project)
 
 directories: $(USED_DIRECTORIES)
 
@@ -180,7 +203,7 @@ $(BUILDDIR)/$(OUTFILE): compile
 
 sim: $(BUILDDIR)/$(OUTFILE)
 	@echo Simulating $<
-	$(SILENTCMD)cd $(BUILDDIR) && $(BASH) -c './$(OUTFILE) $(RUN_FLAGS) | tee simresult.tmp; (! grep -q "ERROR" simresult.tmp); retVal=$$?; $(RM) simresult.tmp; exit $${retVal}'
+	$(SILENTCMD)cd $(BUILDDIR) && $(BASH) -o pipefail -c './$(OUTFILE) $(RUN_FLAGS) | tee simresult.tmp; retVal=$$?; if grep -q "ERROR" simresult.tmp; then retVal=1; fi; $(RM) simresult.tmp; exit $${retVal}'
 
 clean:
 	@echo "Cleaning working files"
@@ -195,6 +218,8 @@ clean:
 
 # clean build files except libraries
 BINS=$(addprefix $(BUILDDIR)/,$(notdir $(basename $(SRCS))))
+# also add libraries which specifically request a rebuild
+BINS+=$(addprefix $(BUILDDIR)/,$(notdir $(basename $(REBUILD_LIBRARIES))))
 clean_project:
 	$(SILENTCMD)$(RM) -f $(addsuffix .bo,$(BINS))
 	$(SILENTCMD)$(RM) -f $(addsuffix .ba,$(BINS))

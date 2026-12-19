@@ -6,16 +6,22 @@ import os
 import re
 
 def main():
-    directory = sys.argv[1]
+    if len(sys.argv) < 3:
+        sys.exit("Usage: bsvDeps.py SOURCE_DIR BUILD_DIR [RUN_TEST [EXTRA_DIR ...]]")
+    directories = [sys.argv[1]] + sys.argv[4:]
     builddir = sys.argv[2]
-    extra_module = ""
-    if(len(sys.argv) > 3):
-        extra_module = sys.argv[3]
+    extra_module = sys.argv[3] if len(sys.argv) > 3 else ""
     projectModules = {}
-    for filename in glob.glob(os.path.join(directory, '*.bsv')):
+    sourceFiles = {}
+    filenames = [filename for directory in directories
+                 for filename in glob.glob(os.path.join(directory, '*.bsv'))]
+    for filename in filenames:
         m = re.match(".*/(.*).bsv", filename)
         modName = m.group(1).strip()
+        if modName in projectModules:
+            sys.exit(f"Duplicate package {modName} in source directories")
         projectModules[modName] = []
+        sourceFiles[modName] = filename
         with open(filename, "r") as f:
             for line in f:
                 if line.strip().startswith("import"):
@@ -39,7 +45,7 @@ def main():
 
     # Create List of modules for dependency resolution
     for m, d in projectModules.items():
-        print("{}/{}.bo: {}/{}.bsv {}".format(builddir, m, directory, m, " ".join(map(lambda x : "{}/{}.bo".format(builddir, x), d))))
+        print("{}/{}.bo: {}/{}.bsv {}".format(builddir, m, os.path.dirname(sourceFiles[m]), m, " ".join(map(lambda x : "{}/{}.bo".format(builddir, x), d))))
 
     depList = []
     # Produce dependency list
