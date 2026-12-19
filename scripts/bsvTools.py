@@ -9,6 +9,7 @@ import glob
 import subprocess
 import re
 import json
+import shlex
 from shutil import which
 
 vendor = "esa.informatik.tu-darmstadt.de"
@@ -472,7 +473,153 @@ class mkYosys():
 
         print(f"Wrote reports to {reportspath}")
 
-commands = {'mkVivado': mkVivado, 'mkVivadoTCL': mkVivadoTCL, 'mkYosys': mkYosys}
+verilogKeywords = {"module", "always", "assign", "begin", "case", "else", "end", "for", "function", "generate", "if",
+                   "initial", "input", "output", "inout", "wire", "reg", "integer", "parameter", "localparam", "genvar",
+                   "task", "while"}
+
+def verilogModules(text):
+    """names of the modules a Verilog source defines, and of those it instantiates but does not define"""
+    text = re.sub(r"/\*.*?\*/|\(\*.*?\*\)", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    defined = set(re.findall(r"^\s*module\s+([\w$]+)", text, re.M))
+    # a statement that starts with a name followed by #( or by an instance name and (
+    used = set(re.findall(r"(?:^|;|\bbegin\b|\bend\b)\s*([A-Za-z_][\w$]*)(?:\s*#\s*\(|\s+[A-Za-z_\\][\w$]*\s*\()", text, re.M))
+    return defined, used - verilogKeywords - defined
+
+def expandInoutAliases(text):
+    """bsc writes inout ports as .external(internal), which the Yosys frontend rejects"""
+    def expand(module):
+        body = module.group(0)
+        header = re.search(r"\bmodule\s+\w+\s*\((.*?)\);", body, re.S)
+        aliases = re.findall(r"\.([\w$]+)\s*\(\s*([\w$]+)\s*\)", header[1]) if header else []
+        if not aliases:
+            return body
+        names = dict((internal, external) for external, internal in aliases)
+        if len(names) != len(aliases):
+            raise ValueError("multiple external names for one inout")
+        ports = re.sub(r"\.([\w$]+)\s*\(\s*([\w$]+)\s*\)", r"\1", header[1])
+        body = body[:header.start(1)] + ports + body[header.end(1):]
+        return re.sub(r"[A-Za-z_][\w$]*", lambda token: names.get(token[0], token[0]), body)
+    return re.sub(r"\bmodule\b.*?\bendmodule\b", expand, text, flags=re.S)
+
+def collectVerilog(top, bscdir, libraries, dest):
+    """copies the modules below top to dest: the output of bsc first, then the library folders in order.
+    Returns the copied files and the names found nowhere (PDK cells)"""
+    library = {}
+    for path in libraries:
+        for filename in [path] if path.endswith(".v") else sorted(glob.glob(os.path.join(path, "*.v"))):
+            with open(filename) as f:
+                for module in verilogModules(f.read())[0]:
+                    library.setdefault(module, filename)
+
+    defined, missing, copied, todo = set(), set(), [], [top]
+    while todo:
+        module = todo.pop()
+        if module in defined or module in missing:
+            continue
+        # bsc writes one module per file, named after it
+        filename = os.path.join(bscdir, module + ".v")
+        if not os.path.isfile(filename):
+            filename = library.get(module)
+        if filename is None:
+            missing.add(module)
+            continue
+        with open(filename) as f:
+            text = expandInoutAliases(f.read())
+        with open(os.path.join(dest, os.path.basename(filename)), "w") as f:
+            f.write(text)
+        copied.append(os.path.basename(filename))
+        new, used = verilogModules(text)
+        defined |= new
+        todo += sorted(used - defined)
+    if top not in defined:
+        print(f"Could not find the Verilog of {top} in {bscdir}")
+        sys.exit(1)
+    return sorted(copied), sorted(missing)
+
+class mkLibreLane():
+    """Design folder librelane/<top> in the build folder, the LibreLane run on it and a summary of its metrics.
+    The folder is the design directory (dir:: in the configs) and holds
+        rtl/           every Verilog module below the top
+        bsv_top.vh     defines BSV_TOP_MODULE, so one chip top can wrap different bsc tops
+        the files of --design_files (chip top, SDC, LEF, GDS) and --configs, the last config wins"""
+
+    def __init__(self, cli):
+        self.design = os.path.join(os.getcwd(), "librelane", cli.topModule)
+        if cli.step != "summary":
+            configs = self.setup(cli)
+        if cli.step == "run":
+            self.run(cli, configs)
+        if cli.step != "setup":
+            self.summary(os.path.join(self.design, "runs", cli.run_tag))
+
+    def setup(self, cli):
+        files = [os.path.join(cli.base_dir, f) for f in cli.design_files]
+        configs = [os.path.join(cli.base_dir, f) for f in cli.configs]
+        missing = [f for f in files + configs if not os.path.isfile(f)]
+        if missing or not configs:
+            print("Missing LibreLane files: " + " ".join(missing) if missing else "Set LIBRELANE_CONFIG to at least one config file")
+            sys.exit(1)
+
+        rtl = os.path.join(self.design, "rtl")
+        shutil.rmtree(rtl, ignore_errors=True)
+        os.makedirs(rtl)
+        libraries = cli.verilog_dir[1:] + list(cli.includes) + [os.path.join(cli.bluespec_dir, "Verilog")]
+        copied, missing = collectVerilog(cli.topModule, cli.verilog_dir[0], libraries, rtl)
+        print(f"Verilog of {cli.topModule}: {' '.join(copied)}")
+        print(f"Left to the PDK: {' '.join(missing)}")
+
+        with open(os.path.join(self.design, "bsv_top.vh"), "w") as f:
+            f.write(f"`define BSV_TOP_MODULE {cli.topModule}\n")
+        for f in files + configs:
+            dest = os.path.join(self.design, os.path.basename(f))
+            if os.path.exists(dest):
+                os.remove(dest)
+            shutil.copyfile(f, dest) # without the mode, a file of the Nix store is read-only
+        print(f"Design folder: {self.design}")
+        return [os.path.basename(f) for f in configs]
+
+    def run(self, cli, configs):
+        cmd = [cli.librelane, "--design-dir", self.design, "--run-tag", cli.run_tag, "--overwrite"]
+        if cli.pdk_root:
+            cmd += ["--manual-pdk", "--pdk-root", cli.pdk_root]
+        if cli.pdk:
+            cmd += ["--pdk", cli.pdk]
+        cmd += shlex.split(cli.librelane_args) + [os.path.join(self.design, c) for c in configs]
+        print("Starting LibreLane: " + " ".join(cmd), flush=True)
+        ret = subprocess.run(cmd).returncode
+        if ret != 0:
+            sys.exit(ret)
+
+    def summary(self, run):
+        metrics = os.path.join(run, "final", "metrics.json")
+        if not os.path.isfile(metrics):
+            print(f"No final metrics in {run}, the run stopped before its end")
+            return
+        with open(metrics) as f:
+            m = json.load(f)
+        period = None
+        if os.path.isfile(os.path.join(run, "resolved.json")):
+            with open(os.path.join(run, "resolved.json")) as f:
+                period = float(json.load(f).get("CLOCK_PERIOD") or 0) or None
+        get = lambda key: m.get(key, "-")
+
+        print(f"run: {run}\nclock period: {period} ns")
+        print(f"die area: {get('design__die__area')} um^2, core area: {get('design__core__area')} um^2")
+        print(f"instances: {get('design__instance__count')} (stdcell area {get('design__instance__area__stdcell')} um^2, "
+              f"macro area {get('design__instance__area__macros')} um^2, utilization {get('design__instance__utilization')})")
+        print(f"power (typ): {get('power__total')} W")
+        print("\n| corner | setup WS (ns) | setup TNS (ns) | hold WS (ns) | Fmax (MHz) |\n|---|---:|---:|---:|---:|")
+        for c in sorted(k.split("corner:")[1] for k in m if k.startswith("timing__setup__ws__corner:")):
+            ws, tns, hold = (m.get(f"timing__{k}__corner:{c}") for k in ("setup__ws", "setup__tns", "hold__ws"))
+            fmax = f"{1000.0 / (period - ws):.0f}" if period and ws is not None and period > ws else "-"
+            print(f"| {c} | " + " | ".join("-" if v is None else f"{v:.3f}" for v in (ws, tns, hold)) + f" | {fmax} |")
+        print()
+        for key in sorted(m):
+            if re.search(r"(drc|lvs|antenna|disconnected|illegal_overlap|xor|density)", key) and "iter" not in key:
+                print(f"{key}: {m[key]}")
+
+commands = {'mkVivado': mkVivado, 'mkVivadoTCL': mkVivadoTCL, 'mkYosys': mkYosys, 'mkLibreLane': mkLibreLane}
 
 def find_bluespec():
     pattern = "Bluespec directory: (.*)"
@@ -510,6 +657,16 @@ def main():
     yosys_group.add_argument('--yosys_commands', help="Use to run arbitrary yosys commands for the generated verilog. Only takes effect if --synth_and_target is not passed", default="", type=str)
     yosys_group.add_argument('--render_netlist', help="The netlist produced by yosys can be rendered to svg by \"netlistsvg\". If the netlist is created by a command in --yosys_commands, the filename can be passed here.", nargs='*', default="", type=str)
     yosys_group.add_argument('--render_convert', help="The generated svg can be converted for easier usability", default="", choices=mkYosys.valid_render_exts, type=str)
+
+    librelane = parser.add_argument_group("mkLibreLane", description="Options for the LibreLane flow. The first --verilog_dir is the output of bsc, the others are searched for the modules it instantiates.")
+    librelane.add_argument('--step', help="setup: only the design folder, run: the folder and the flow, summary: metrics of the last run", default="run", choices=["setup", "run", "summary"], type=str)
+    librelane.add_argument('--configs', help="LibreLane config files, later ones override earlier ones", nargs='*', default=[], type=str)
+    librelane.add_argument('--design_files', help="Files copied into the design folder", nargs='*', default=[], type=str)
+    librelane.add_argument('--librelane', help="LibreLane executable", default="librelane", type=str)
+    librelane.add_argument('--librelane_args', help="Further arguments for LibreLane, e.g. \"--to OpenROAD.Floorplan\"", default="", type=str)
+    librelane.add_argument('--run_tag', help="Name of the run folder", default="run", type=str)
+    librelane.add_argument('--pdk', help="Name of the PDK", default="", type=str)
+    librelane.add_argument('--pdk_root', help="Folder of a manually installed PDK", default="", type=str)
 
     cli = parser.parse_args()
 

@@ -165,6 +165,36 @@ yosys: compile_top
 				$(RENDER_CONVERT) \
 				$(YOSYS_VERILOG_INCLUDES)
 
+# LibreLane flow on the Verilog of TOP_MODULE, see mkLibreLane in bsvTools.py for the design folder
+#   LIBRELANE_CONFIG  config files, later ones override earlier ones
+#   LIBRELANE_FILES   chip top, SDC, LEF, GDS: copied into the design folder (dir:: in the configs)
+#   LIBRELANE_PDK     PDK name, with PDK_ROOT for a manually installed one
+#   LIBRELANE_ARGS    further arguments, e.g. "--to OpenROAD.Floorplan"
+LIBRELANE      ?= librelane
+LIBRELANE_TAG  ?= run
+LIBRELANE_CALL  = $(SILENTCMD)cd $(BUILDDIR); $(BSV_TOOLS_PY) $(PWD) \
+	mkLibreLane $(PROJECT_NAME) \
+				$(TOP_MODULE) \
+				--verilog_dir $(VERILOGDIR) $(VERILOGDIR_EXTRAS) \
+				$(if $(LIBRELANE_CONFIG),--configs $(LIBRELANE_CONFIG)) \
+				$(if $(LIBRELANE_FILES),--design_files $(LIBRELANE_FILES)) \
+				--librelane "$(LIBRELANE)" \
+				--librelane_args="$(LIBRELANE_ARGS)" \
+				--run_tag $(LIBRELANE_TAG) \
+				--pdk "$(LIBRELANE_PDK)" \
+				--pdk_root "$(PDK_ROOT)"
+
+.PHONY: librelane librelane_setup librelane_summary
+librelane: compile_top
+	$(LIBRELANE_CALL) --step run
+
+# only the design folder
+librelane_setup: compile_top
+	$(LIBRELANE_CALL) --step setup
+
+librelane_summary:
+	$(LIBRELANE_CALL) --step summary
+
 else
 BASEPARAMS=-sim
 BASEPARAMS_SIM=$(BASEPARAMS)

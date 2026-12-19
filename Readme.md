@@ -123,6 +123,18 @@ report_utilization -file $project_dir/${project_name}_util.rpt
 write_checkpoint -force $project_dir/${project_name}_syn.dcp
 ```
 
+Run the [LibreLane](https://github.com/librelane/librelane) ASIC flow on the generated Verilog:
+
+```sh
+make SIM_TYPE=VERILOG librelane LIBRELANE_PDK=ihp-sg13cmos5l LIBRELANE_CONFIG="config.yaml floorplan.yaml" LIBRELANE_FILES="chip_top.v chip_top.sdc"
+```
+
+The design folder `build/librelane/TOP_MODULE` gets the config files, `LIBRELANE_FILES` and in `rtl/` every Verilog
+module below `TOP_MODULE`, from bsc, `VERILOGDIR_EXTRAS` and the Bluespec library. In the config use
+`VERILOG_FILES: [dir::chip_top.v, dir::rtl/*.v]`. A chip top that includes `bsv_top.vh` and instantiates
+`` `BSV_TOP_MODULE `` works for every bsc top with the same ports. `librelane_setup` stops after the design folder,
+`librelane_summary` prints the metrics of the last run, `LIBRELANE_ARGS="--to OpenROAD.Floorplan"` passes arguments on.
+
 _For more examples, please refer to the [Documentation](https://github.com/esa-tu-darmstadt/BSVTools/wiki)_
 
 
